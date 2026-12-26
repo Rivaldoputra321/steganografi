@@ -1,0 +1,801 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <title>Stegano: sembunyikan pesan di gambar dan audio</title>
+  <meta name="claude:search" content="Alat steganografi LSB dengan dua halaman, Gambar dan Audio. Pengguna menyembunyikan atau mengekstrak pesan teks di gambar PNG dan audio WAV (input MP3 juga bisa), opsional dengan kata sandi AES. Ada pratinjau gambar asli, hasil, dan peta selisih piksel, serta bentuk gelombang audio. Mirip image dan audio steganography encoder decoder.">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=DM+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;700&display=swap">
+  <link rel="stylesheet" href="stegano.css">
+</head>
+<body>
+  <header class="top">
+    <div class="bar">
+      <a class="brand" href="#gambar">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span>stegano</span>
+      </a>
+      <nav class="switch" aria-label="Navigasi">
+        <a href="#gambar">Gambar</a>
+        <a href="#audio">Audio</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="page" data-page="gambar" id="pg-gambar" hidden></section>
+    <section class="page" data-page="audio" id="pg-audio" hidden></section>
+  </main>
+
+  <footer>Semua diproses di perangkat Anda. Tidak ada yang diunggah.</footer>
+
+  <script>
+    (function () {
+      "use strict";
+
+      /* ===== 1. Konstanta & Utilitas ===== */
+      const MAGIC = [0x53, 0x54, 0x47, 0x31]; // "STG1"
+      const HDR = 9;
+
+      const enc = new TextEncoder();
+      const dec = new TextDecoder();
+
+      const $ = (id) => document.getElementById(id);
+      const fmt = (n) => n.toLocaleString("id-ID");
+      const yieldUI = () => new Promise((r) => setTimeout(r, 0));
+
+      const setMsg = (el, text, cls) => {
+        el.textContent = text;
+        el.className = "msg " + (cls || "");
+      };
+
+      const save = (blob, name) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+
+      const stat = (label, value) => `<div><span>${label}</span><b>${value}</b></div>`;
+
+      /* ===== 2. Kriptografi (salt 16B + iv 12B + ciphertext) ===== */
+      async function deriveKey(pass, salt) {
+        const base = await crypto.subtle.importKey(
+          "raw",
+          enc.encode(pass),
+          "PBKDF2",
+          false,
+          ["deriveKey"]
+        );
+
+        return crypto.subtle.deriveKey(
+          { name: "PBKDF2", salt, iterations: 150000, hash: "SHA-256" },
+          base,
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["encrypt", "decrypt"]
+        );
+      }
+
+      async function encrypt(bytes, pass) {
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const key = await deriveKey(pass, salt);
+        const ct = new Uint8Array(
+          await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes)
+        );
+
+        const out = new Uint8Array(28 + ct.length);
+        out.set(salt, 0);
+        out.set(iv, 16);
+        out.set(ct, 28);
+        return out;
+      }
+
+      async function decrypt(bytes, pass) {
+        if (bytes.length < 29) throw new Error("Data terenkripsi rusak.");
+        const key = await deriveKey(pass, bytes.slice(0, 16));
+        return new Uint8Array(
+          await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: bytes.slice(16, 28) },
+            key,
+            bytes.slice(28)
+          )
+        );
+      }
+
+      /* ===== 3. Inti LSB (Gambar & Audio) ===== */
+      async function buildPayload(text, pass) {
+        let payload = enc.encode(text);
+        let flag = 0;
+        if (pass) {
+          payload = await encrypt(payload, pass);
+          flag = 1;
+        }
+        return { payload, flag };
+      }
+
+      function writePacket(target, indexOf, payload, flag) {
+        const pk = new Uint8Array(HDR + payload.length);
+        pk.set(MAGIC, 0);
+        pk[4] = flag;
+        new DataView(pk.buffer).setUint32(5, payload.length);
+        pk.set(payload, HDR);
+
+        const totalBits = pk.length * 8;
+        for (let i = 0; i < totalBits; i++) {
+          const idx = indexOf(i);
+          target[idx] = (target[idx] & 0xfe) | ((pk[i >> 3] >> (7 - (i & 7))) & 1);
+        }
+        return totalBits;
+      }
+
+      function readBytes(src, indexOf, from, count) {
+        const out = new Uint8Array(count);
+        const totalBits = count * 8;
+        for (let i = 0; i < totalBits; i++) {
+          out[i >> 3] |= (src[indexOf(from * 8 + i)] & 1) << (7 - (i & 7));
+        }
+        return out;
+      }
+
+      async function readMessage(src, indexOf, total, pass, notFound) {
+        if (total < HDR) throw new Error("File terlalu kecil.");
+
+        const h = readBytes(src, indexOf, 0, HDR);
+        if (!MAGIC.every((m, i) => h[i] === m)) throw new Error(notFound);
+
+        const len = new DataView(h.buffer).getUint32(5);
+        if (len > total - HDR) throw new Error("Data pesan rusak.");
+
+        await yieldUI();
+
+        let payload = readBytes(src, indexOf, HDR, len);
+        if (h[4] === 1) {
+          if (!pass) throw new Error("Pesan ini dienkripsi. Masukkan kata sandi.");
+          try {
+            payload = await decrypt(payload, pass);
+          } catch {
+            throw new Error("Kata sandi salah atau data rusak.");
+          }
+        }
+        return dec.decode(payload);
+      }
+
+      /* ===== 4. Modul Gambar ===== */
+      const imgIndex = (i) => Math.floor(i / 3) * 4 + (i % 3);
+      const imgTotal = (w, h) => Math.floor((w * h * 3) / 8);
+      const toBlob = (canvas, type) => new Promise((res) => canvas.toBlob(res, type));
+
+      function loadImage(file) {
+        return new Promise((res, rej) => {
+          const url = URL.createObjectURL(file);
+          const img = new Image();
+          img.onload = () => res({ img, url });
+          img.onerror = () => rej(new Error("File bukan gambar yang valid."));
+          img.src = url;
+        });
+      }
+
+      function drawCanvas(img) {
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+
+        const ctx = c.getContext("2d", { willReadFrequently: true });
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0);
+        return { c, ctx };
+      }
+
+      async function diffMap(a, b, w, h) {
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+
+        const ctx = c.getContext("2d");
+        const out = ctx.createImageData(w, h);
+        let changed = 0;
+
+        for (let i = 0; i < a.length; i += 4) {
+          const ch = a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2];
+          if (ch) changed++;
+
+          out.data[i] = ch ? 255 : 29;
+          out.data[i + 1] = ch ? 200 : 23;
+          out.data[i + 2] = ch ? 61 : 64;
+          out.data[i + 3] = 255;
+        }
+
+        ctx.putImageData(out, 0, 0);
+        return { blob: await toBlob(c, "image/png"), changed };
+      }
+
+      /* ===== 5. Modul Audio (WAV PCM 16-bit) ===== */
+      function parseWav(buf) {
+        const v = new DataView(buf);
+        if (
+          buf.byteLength < 44 ||
+          v.getUint32(0) !== 0x52494646 ||
+          v.getUint32(8) !== 0x57415645
+        ) {
+          throw new Error("Bukan file WAV yang valid.");
+        }
+
+        let p = 12;
+        let f = null;
+
+        while (p + 8 <= buf.byteLength) {
+          const id = v.getUint32(p);
+          const sz = v.getUint32(p + 4, true);
+
+          if (id === 0x666d7420) {
+            f = { tag: v.getUint16(p + 8, true), bits: v.getUint16(p + 22, true) };
+          }
+          if (id === 0x64617461) {
+            if (!f || f.tag !== 1 || f.bits !== 16) {
+              throw new Error("Hanya WAV PCM 16-bit yang didukung.");
+            }
+            const n = Math.floor(Math.min(sz, buf.byteLength - p - 8) / 2);
+            return { start: p + 8, n, total: Math.floor(n / 8) };
+          }
+          p += 8 + sz + (sz & 1);
+        }
+        throw new Error("Data audio tidak ditemukan.");
+      }
+
+      const sampleView = (buf, d) =>
+        d.start % 2 === 0 ? new Int16Array(buf, d.start, d.n) : null;
+
+      function writeAudioPacket(buf, d, payload, flag) {
+        const view = sampleView(buf, d);
+        if (view) return writePacket(view, (i) => i, payload, flag);
+        return writePacket(new Uint8Array(buf), (i) => d.start + 2 * i, payload, flag);
+      }
+
+      function readAudioMessage(buf, d, pass) {
+        const view = sampleView(buf, d);
+        const notFound = "Tidak ditemukan pesan tersembunyi. Pastikan WAV belum dikompresi ulang.";
+        if (view) {
+          return readMessage(view, (i) => i, d.total, pass, notFound);
+        }
+        return readMessage(new Uint8Array(buf), (i) => d.start + 2 * i, d.total, pass, notFound);
+      }
+
+      async function getWav(file) {
+        const raw = await file.arrayBuffer();
+        const v = new DataView(raw);
+
+        if (
+          raw.byteLength > 12 &&
+          v.getUint32(0) === 0x52494646 &&
+          v.getUint32(8) === 0x57415645
+        ) {
+          try {
+            parseWav(raw);
+            return raw;
+          } catch {}
+        }
+
+        let audioBuffer;
+        try {
+          const ctx = new (window.AudioContext || window.webkitAudioContext)();
+          audioBuffer = await ctx.decodeAudioData(raw.slice(0));
+          ctx.close();
+        } catch {
+          throw new Error("Format audio tidak dapat dibaca browser.");
+        }
+
+        const ch = audioBuffer.numberOfChannels;
+        const n = audioBuffer.length;
+        const r = audioBuffer.sampleRate;
+        const out = new ArrayBuffer(44 + n * ch * 2);
+        const w = new DataView(out);
+
+        const writeStr = (offset, text) => {
+          for (let i = 0; i < text.length; i++) w.setUint8(offset + i, text.charCodeAt(i));
+        };
+
+        writeStr(0, "RIFF");
+        w.setUint32(4, 36 + n * ch * 2, true);
+        writeStr(8, "WAVEfmt ");
+        w.setUint32(16, 16, true);
+        w.setUint16(20, 1, true);
+        w.setUint16(22, ch, true);
+        w.setUint32(24, r, true);
+        w.setUint32(28, r * ch * 2, true);
+        w.setUint16(32, ch * 2, true);
+        w.setUint16(34, 16, true);
+        writeStr(36, "data");
+        w.setUint32(40, n * ch * 2, true);
+
+        const pcm = new Int16Array(out, 44, n * ch);
+        const channels = Array.from({ length: ch }, (_, c) => audioBuffer.getChannelData(c));
+        for (let i = 0; i < n; i++) {
+          for (let c = 0; c < ch; c++) {
+            const x = Math.max(-1, Math.min(1, channels[c][i]));
+            pcm[i * ch + c] = x < 0 ? x * 32768 : x * 32767;
+          }
+        }
+        return out;
+      }
+
+      function drawWave(canvas, buf, d, used) {
+        const W = 1200;
+        const H = 200;
+        const ctx = canvas.getContext("2d");
+        const samples = sampleView(buf, d);
+        const v = samples ? null : new DataView(buf);
+        const cs = getComputedStyle(document.documentElement);
+
+        const base = cs.getPropertyValue("--muted").trim() || "#888";
+        const hi = cs.getPropertyValue("--accent").trim() || "#2b4fff";
+
+        ctx.clearRect(0, 0, W, H);
+        const usedX = used ? Math.max(3, Math.ceil((used / d.n) * W)) : 0;
+
+        for (let x = 0; x < W; x++) {
+          const i0 = Math.floor((x * d.n) / W);
+          const i1 = Math.max(i0 + 1, Math.floor(((x + 1) * d.n) / W));
+          const step = Math.max(1, Math.ceil((i1 - i0) / 256));
+
+          let mn = 0;
+          let mx = 0;
+          for (let i = i0; i < i1; i += step) {
+            const s = samples ? samples[i] : v.getInt16(d.start + 2 * i, true);
+            if (s < mn) mn = s;
+            if (s > mx) mx = s;
+          }
+
+          const y1 = H / 2 - ((mx / 32768) * H) / 2;
+          const y2 = H / 2 - ((mn / 32768) * H) / 2;
+
+          ctx.fillStyle = x < usedX ? hi : base;
+          ctx.fillRect(x, y1, 1, Math.max(1, y2 - y1));
+        }
+      }
+
+      /* ===== 6. Konfigurasi & Render Halaman Alat ===== */
+      const ENV_SVG = `
+        <g transform="rotate(10 190 130)">
+          <rect x="150" y="104" width="76" height="50" rx="8" fill="#ff6b4a" stroke="#1d1740" stroke-width="4"/>
+          <path d="M154 110l34 24 34-24" fill="none" stroke="#1d1740" stroke-width="4" stroke-linejoin="round"/>
+        </g>
+        <path d="M214 28l4 10 10 4-10 4-4 10-4-10-10-4 10-4z" fill="#7b5cff" stroke="#1d1740" stroke-width="2.5" stroke-linejoin="round"/>
+      `;
+
+      const BARS_COLORS = ["#ff6b4a", "#ffc83d", "#2fd6a3", "#7b5cff", "#38b6ff"];
+      const BARS_SVG = [20, 44, 70, 36, 80, 56, 28, 64, 40, 24, 12]
+        .map(
+          (h, i) =>
+            `<rect x="${36 + i * 14}" y="${85 - h / 2}" width="8" height="${h}" rx="4" fill="${BARS_COLORS[i % 5]}" stroke="#1d1740" stroke-width="2"/>`
+        )
+        .join("");
+
+      const TOOLS = {
+        i: {
+          page: "gambar",
+          kicker: "Steganografi gambar · PNG",
+          hero: "Selipkan rahasia di dalam foto",
+          sub: "Sisipkan pesan ke piksel gambar. Hasilnya selalu PNG dan tampak sama dengan aslinya.",
+          g: ["#ffe27a", "#ff9a76"],
+          art: `
+            <svg viewBox="0 0 240 180">
+              <rect x="20" y="22" width="170" height="124" rx="16" fill="#fff" stroke="#1d1740" stroke-width="4"/>
+              <rect x="32" y="34" width="146" height="82" rx="8" fill="#7ad7ff"/>
+              <circle cx="146" cy="56" r="14" fill="#ffc83d" stroke="#1d1740" stroke-width="3"/>
+              <path d="M32 116V92l36-32 30 26 24-18 56 40v8z" fill="#2fd6a3" stroke="#1d1740" stroke-width="3" stroke-linejoin="round"/>
+              <g stroke="#1d1740" stroke-width="2">
+                <rect x="44" y="124" width="12" height="12" fill="#ff6b4a"/>
+                <rect x="60" y="124" width="12" height="12" fill="#7b5cff"/>
+                <rect x="76" y="124" width="12" height="12" fill="#ffc83d"/>
+              </g>
+              ${ENV_SVG}
+            </svg>`,
+          accept: "image/*",
+          label: "Gambar sampul",
+          decLabel: "Gambar hasil steganografi",
+          ext: "PNG",
+          empty: "Pilih gambar untuk melihat pratinjau",
+          decEmpty: "Pesan hasil ekstrak akan tampil di sini",
+          note: "Simpan dan kirim sebagai PNG. JPG atau kompresi lain akan merusak pesan.",
+        },
+        a: {
+          page: "audio",
+          kicker: "Steganografi audio · WAV",
+          hero: "Bisikkan pesan ke dalam suara",
+          sub: "Sisipkan pesan ke sampel suara. Input MP3, WAV, M4A, atau OGG; hasilnya selalu WAV.",
+          g: ["#8fe3ff", "#c3b2ff"],
+          art: `
+            <svg viewBox="0 0 240 180">
+              <rect x="16" y="30" width="190" height="110" rx="22" fill="#fff" stroke="#1d1740" stroke-width="4"/>
+              ${BARS_SVG}
+              ${ENV_SVG}
+            </svg>`,
+          accept: "audio/*,.wav,.mp3,.m4a,.ogg",
+          label: "File audio",
+          decLabel: "WAV hasil steganografi",
+          ext: "WAV",
+          empty: "Pilih audio untuk melihat bentuk gelombang",
+          decEmpty: "Pesan hasil ekstrak akan tampil di sini",
+          note: "Untuk mengekstrak, gunakan WAV hasil aplikasi ini. Mengubahnya ke MP3 atau AAC akan menghapus pesan.",
+        },
+      };
+
+      const state = { i: {}, a: {} };
+
+      const dropHTML = (p, k, accept) => `
+        <input class="sr" type="file" id="${p}${k}File" accept="${accept}">
+        <label class="drop" for="${p}${k}File">
+          <span class="up" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 16V5M7 10l5-5 5 5M5 19h14"/>
+            </svg>
+          </span>
+          <span class="dt">
+            <b>Seret berkas ke sini</b>
+            <span>atau klik untuk memilih</span>
+          </span>
+          <span class="fn"></span>
+        </label>
+      `;
+
+      function render(p) {
+        const c = TOOLS[p];
+        const root = $("pg-" + c.page);
+        const st = state[p];
+
+        root.innerHTML = `
+          <section class="hero" style="--g1:${c.g[0]}; --g2:${c.g[1]}">
+            <div>
+              <span class="pill">${c.kicker}</span>
+              <h1>${c.hero}</h1>
+              <p>${c.sub}</p>
+            </div>
+            <div class="hero-art" aria-hidden="true">${c.art}</div>
+          </section>
+
+          <div class="work">
+            <div class="panel">
+              <div class="mode" role="group" aria-label="Mode">
+                <button type="button" data-m="enc" aria-selected="true">Sembunyikan</button>
+                <button type="button" data-m="dec" aria-selected="false">Ekstrak</button>
+              </div>
+
+              <div class="form" data-mode="enc">
+                <div class="field">
+                  <span class="lbl">${c.label}</span>
+                  ${dropHTML(p, "Enc", c.accept)}
+                  <div class="hint" id="${p}Cap"></div>
+                </div>
+                <div class="field">
+                  <label class="lbl" for="${p}Text">Pesan rahasia</label>
+                  <textarea id="${p}Text" placeholder="Tulis pesan yang akan disembunyikan"></textarea>
+                  <div class="meter"><i id="${p}Bar"></i></div>
+                  <div class="hint" id="${p}Use"></div>
+                </div>
+                <div class="field">
+                  <label class="lbl" for="${p}Pass">Kata sandi <em>(opsional)</em></label>
+                  <input type="password" id="${p}Pass" autocomplete="new-password" placeholder="Enkripsi AES-GCM bila diisi">
+                </div>
+                <div class="field">
+                  <div class="row">
+                    <button class="btn" id="${p}EncBtn">Sembunyikan pesan</button>
+                    <button class="btn ghost" id="${p}Dl" hidden>Unduh ${c.ext}</button>
+                  </div>
+                  <div class="msg" id="${p}Msg" role="status"></div>
+                  <p class="hint">${c.note}</p>
+                </div>
+              </div>
+
+              <div class="form" data-mode="dec" hidden>
+                <div class="field">
+                  <span class="lbl">${c.decLabel}</span>
+                  ${dropHTML(p, "Dec", c.accept)}
+                </div>
+                <div class="field">
+                  <label class="lbl" for="${p}DecPass">Kata sandi <em>(jika dienkripsi)</em></label>
+                  <input type="password" id="${p}DecPass" autocomplete="off">
+                </div>
+                <div class="field">
+                  <div class="row">
+                    <button class="btn" id="${p}DecBtn">Ekstrak pesan</button>
+                  </div>
+                  <div class="msg" id="${p}DecMsg" role="status"></div>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="stage" data-mode="enc" id="${p}Stage" aria-live="polite">
+                <div class="empty">${c.empty}</div>
+              </div>
+              <div class="stage" data-mode="dec" id="${p}DecStage" aria-live="polite" hidden>
+                <div class="empty">${c.decEmpty}</div>
+              </div>
+            </div>
+          </div>
+        `;
+
+        const msg = $(p + "Msg");
+        const stage = $(p + "Stage");
+        const dstage = $(p + "DecStage");
+
+        root.querySelectorAll(".mode button").forEach((b) => {
+          b.onclick = () => {
+            root.querySelectorAll(".mode button").forEach((x) => x.setAttribute("aria-selected", x === b));
+            root.querySelectorAll("[data-mode]").forEach((s) => (s.hidden = s.dataset.mode !== b.dataset.m));
+          };
+        });
+
+        const updateUse = () => {
+          const n = enc.encode($(p + "Text").value).length + ($(p + "Pass").value ? 28 : 0);
+          const over = st.cap != null && n > st.cap;
+          const bar = $(p + "Bar");
+          const el = $(p + "Use");
+
+          el.textContent = st.cap != null ? `${fmt(n)} dari ${fmt(st.cap)} byte` : `${fmt(n)} byte`;
+          el.className = "hint" + (over ? " err" : "");
+          bar.style.width = (st.cap ? Math.min(100, (n / st.cap) * 100) : 0) + "%";
+          bar.parentNode.className = "meter" + (over ? " over" : "");
+        };
+
+        $(p + "Text").oninput = updateUse;
+        $(p + "Pass").oninput = updateUse;
+
+        $(p + "EncFile").onchange = async (e) => {
+          const f = e.target.files[0];
+          st.cover = null;
+          st.cap = null;
+          $(p + "Cap").textContent = "";
+          $(p + "Dl").hidden = true;
+
+          if (!f) {
+            stage.innerHTML = `<div class="empty">${c.empty}</div>`;
+            updateUse();
+            return;
+          }
+
+          try {
+            if (p === "i") {
+              st.cover = await loadImage(f);
+              const { naturalWidth: w, naturalHeight: h } = st.cover.img;
+              st.cap = Math.max(imgTotal(w, h) - HDR, 0);
+              stage.innerHTML = `
+                <div class="view"><img alt="Pratinjau gambar sampul" src="${st.cover.url}"></div>
+                <div class="stats">
+                  ${stat("Dimensi", `${w}×${h} px`)}
+                  ${stat("Kapasitas", fmt(st.cap) + " byte")}
+                </div>
+              `;
+            } else {
+              const buf = await getWav(f);
+              const d = parseWav(buf);
+              st.cover = { buf, d };
+              st.cap = Math.max(d.total - HDR, 0);
+              stage.innerHTML = `
+                <canvas class="wave" width="1200" height="200"></canvas>
+                <div class="stats">
+                  ${stat("Sampel", fmt(d.n))}
+                  ${stat("Kapasitas", fmt(st.cap) + " byte")}
+                </div>
+              `;
+              drawWave(stage.querySelector("canvas"), buf, d, 0);
+            }
+            $(p + "Cap").textContent = `Kapasitas maksimal ${fmt(st.cap)} byte.`;
+            setMsg(msg, "");
+          } catch (err) {
+            setMsg(msg, err.message, "err");
+          }
+          updateUse();
+        };
+
+        $(p + "EncBtn").onclick = async () => {
+          const text = $(p + "Text").value;
+          const pass = $(p + "Pass").value;
+          $(p + "Dl").hidden = true;
+
+          if (!st.cover) {
+            return setMsg(
+              msg,
+              p === "i" ? "Pilih gambar sampul terlebih dahulu." : "Pilih file audio terlebih dahulu.",
+              "err"
+            );
+          }
+          if (!text) return setMsg(msg, "Tulis pesan yang akan disembunyikan.", "err");
+
+          $(p + "EncBtn").disabled = true;
+          setMsg(msg, "Memproses...");
+          await yieldUI();
+
+          try {
+            const { payload, flag } = await buildPayload(text, pass);
+            if (payload.length > st.cap) {
+              throw new Error(`Pesan terlalu besar (${fmt(payload.length)} byte). Maksimal ${fmt(st.cap)} byte.`);
+            }
+
+            if (p === "i") {
+              const { c: cv, ctx } = drawCanvas(st.cover.img);
+              const w = cv.width;
+              const h = cv.height;
+              const orig = ctx.getImageData(0, 0, w, h);
+              const data = ctx.getImageData(0, 0, w, h);
+
+              const bits = writePacket(data.data, imgIndex, payload, flag);
+              ctx.putImageData(data, 0, 0);
+
+              const blob = await toBlob(cv, "image/png");
+              const diff = await diffMap(orig.data, data.data, w, h);
+              st.out = blob;
+
+              const urls = [st.cover.url, URL.createObjectURL(blob), URL.createObjectURL(diff.blob)];
+              const notes = [
+                "Gambar asli.",
+                "Gambar berisi pesan. Secara visual identik dengan asli.",
+                "Peta selisih: titik terang adalah piksel yang bit terakhirnya berubah.",
+              ];
+
+              stage.innerHTML = `
+                <div class="views" role="group" aria-label="Tampilan">
+                  ${["Asli", "Hasil", "Selisih"]
+                    .map((t, i) => `<button type="button" data-v="${i}" aria-selected="${i === 1}">${t}</button>`)
+                    .join("")}
+                </div>
+                <div class="view"><img alt="Pratinjau" src="${urls[1]}"></div>
+                <p class="note">${notes[1]}</p>
+                <div class="stats">
+                  ${stat("Bit disisipkan", fmt(bits))}
+                  ${stat("Piksel berubah", `${fmt(diff.changed)} dari ${fmt(w * h)} (${((diff.changed / (w * h)) * 100).toFixed(2)}%)`)}
+                </div>
+              `;
+
+              stage.querySelectorAll(".views button").forEach((b) => {
+                b.onclick = () => {
+                  const i = +b.dataset.v;
+                  stage.querySelectorAll(".views button").forEach((x) => x.setAttribute("aria-selected", x === b));
+                  stage.querySelector("img").src = urls[i];
+                  stage.querySelector(".note").textContent = notes[i];
+                };
+              });
+            } else {
+              const outBuf = st.cover.buf.slice(0);
+              const d = st.cover.d;
+              const bits = writeAudioPacket(outBuf, d, payload, flag);
+              const blob = new Blob([outBuf], { type: "audio/wav" });
+              st.out = blob;
+
+              stage.innerHTML = `
+                <canvas class="wave" width="1200" height="200"></canvas>
+                <audio controls src="${URL.createObjectURL(blob)}"></audio>
+                <p class="note">Bagian berwarna aksen adalah sampel yang membawa pesan. Suaranya tidak berubah secara terdengar.</p>
+                <div class="stats">
+                  ${stat("Bit disisipkan", fmt(bits))}
+                  ${stat("Sampel terpakai", `${fmt(bits)} dari ${fmt(d.n)} (${((bits / d.n) * 100).toFixed(2)}%)`)}
+                </div>
+              `;
+              drawWave(stage.querySelector("canvas"), outBuf, d, bits);
+            }
+
+            $(p + "Dl").hidden = false;
+            setMsg(msg, "Berhasil. Unduh file hasilnya.", "ok");
+          } catch (err) {
+            setMsg(msg, err.message, "err");
+          } finally {
+            $(p + "EncBtn").disabled = false;
+          }
+        };
+
+        $(p + "Dl").onclick = () => save(st.out, "steganografi." + c.ext.toLowerCase());
+
+        $(p + "DecBtn").onclick = async () => {
+          const dm = $(p + "DecMsg");
+          const f = $(p + "DecFile").files[0];
+          const pass = $(p + "DecPass").value;
+
+          if (!f) return setMsg(dm, "Pilih file yang akan diekstrak.", "err");
+
+          $(p + "DecBtn").disabled = true;
+          setMsg(dm, "Memproses...");
+          await yieldUI();
+
+          try {
+            let text;
+            if (p === "i") {
+              const { img } = await loadImage(f);
+              const { c: cv, ctx } = drawCanvas(img);
+              text = await readMessage(
+                ctx.getImageData(0, 0, cv.width, cv.height).data,
+                imgIndex,
+                imgTotal(cv.width, cv.height),
+                pass,
+                "Tidak ditemukan pesan tersembunyi. Pastikan gambar berformat PNG dan belum dikompresi ulang."
+              );
+            } else {
+              const buf = await f.arrayBuffer();
+              const d = parseWav(buf);
+              text = await readAudioMessage(buf, d, pass);
+            }
+
+            dstage.innerHTML = `
+              <div class="reveal">
+                <small>PESAN TERSEMBUNYI</small>
+                <p></p>
+              </div>
+              <div class="stats">
+                ${stat("Panjang", fmt(enc.encode(text).length) + " byte")}
+                ${stat("Karakter", fmt([...text].length))}
+              </div>
+            `;
+            dstage.querySelector("p").textContent = text;
+            setMsg(dm, "Pesan berhasil diekstrak.", "ok");
+          } catch (err) {
+            dstage.innerHTML = `<div class="empty">${c.decEmpty}</div>`;
+            setMsg(dm, err.message, "err");
+          } finally {
+            $(p + "DecBtn").disabled = false;
+          }
+        };
+
+        root.querySelectorAll(".drop").forEach((d) => {
+          const inp = d.previousElementSibling;
+          const nm = d.querySelector(".fn");
+
+          inp.addEventListener("change", () => {
+            nm.textContent = inp.files[0] ? inp.files[0].name : "";
+          });
+
+          ["dragenter", "dragover"].forEach((ev) =>
+            d.addEventListener(ev, (e) => {
+              e.preventDefault();
+              d.classList.add("on");
+            })
+          );
+
+          ["dragleave", "drop"].forEach((ev) =>
+            d.addEventListener(ev, (e) => {
+              e.preventDefault();
+              d.classList.remove("on");
+            })
+          );
+
+          d.addEventListener("drop", (e) => {
+            if (e.dataTransfer.files.length) {
+              inp.files = e.dataTransfer.files;
+              inp.dispatchEvent(new Event("change"));
+            }
+          });
+        });
+
+        updateUse();
+      }
+
+      render("i");
+      render("a");
+
+      /* ===== 7. Navigasi (#gambar, #audio) ===== */
+      const names = ["gambar", "audio"];
+
+      function route() {
+        const h = location.hash.slice(1);
+        const name = names.includes(h) ? h : "gambar";
+
+        document.querySelectorAll(".page").forEach((s) => (s.hidden = s.dataset.page !== name));
+        document.querySelectorAll(".switch a").forEach((a) => {
+          if (a.getAttribute("href") === "#" + name) a.setAttribute("aria-current", "page");
+          else a.removeAttribute("aria-current");
+        });
+
+        window.scrollTo(0, 0);
+      }
+
+      window.addEventListener("hashchange", route);
+      route();
+    })();
+  </script>
+</body>
+</html>
